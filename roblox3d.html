@@ -1,0 +1,781 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<title>Baseplate Runner — Bacon Edition</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#8ec5ff;
+    font-family:system-ui,sans-serif;user-select:none}
+  canvas{display:block}
+  #hud{position:fixed;top:14px;left:14px;padding:10px 14px;border-radius:12px;
+    background:rgba(15,20,30,.55);color:#fff;font-size:14px;line-height:1.5;
+    backdrop-filter:blur(6px);pointer-events:none}
+  #hud b{color:#ffd166}
+  #hint{position:fixed;bottom:12px;left:0;right:0;text-align:center;
+    color:#fff;font-size:13px;opacity:.85;text-shadow:0 1px 3px #0008;pointer-events:none}
+  #loading{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;
+    background:#8ec5ff;color:#123;font-size:20px;font-weight:600;z-index:10}
+</style>
+</head>
+<body>
+<div id="loading">Загрузка мира…</div>
+<div id="hud">
+  <div>Скорость: <b id="spd">0</b></div>
+  <div>Прыжков в воздухе: <b id="air">0</b></div>
+  <div>Собрано: <b id="coins">0</b> / <span id="total">0</span></div>
+</div>
+<div id="hint">WASD — движение · Пробел — прыжок (двойной) · Shift — бег · Мышь — камера · Колесо — зум</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+
+/* ============================================================
+   БАЗА
+============================================================ */
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x9fd0ff);
+scene.fog = new THREE.Fog(0x9fd0ff, 60, 220);
+
+const camera = new THREE.PerspectiveCamera(60, innerWidth/innerHeight, 0.1, 600);
+const renderer = new THREE.WebGLRenderer({ antialias:true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+document.body.appendChild(renderer.domElement);
+document.getElementById('loading').remove();
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth/innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+/* ============================================================
+   СВЕТ
+============================================================ */
+scene.add(new THREE.HemisphereLight(0xcfe8ff, 0x6b8f5a, 0.9));
+
+const sun = new THREE.DirectionalLight(0xfff3d6, 2.2);
+sun.position.set(40, 70, 30);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.camera.near = 1;
+sun.shadow.camera.far = 200;
+const S = 70;
+sun.shadow.camera.left = -S; sun.shadow.camera.right = S;
+sun.shadow.camera.top = S;   sun.shadow.camera.bottom = -S;
+sun.shadow.bias = -0.0005;
+scene.add(sun);
+scene.add(sun.target);
+
+const fill = new THREE.DirectionalLight(0xffc9a0, 0.5);
+fill.position.set(-30, 20, -20);
+scene.add(fill);
+
+/* ============================================================
+   ПРОЦЕДУРНЫЕ ТЕКСТУРЫ
+============================================================ */
+function makeCanvasTexture(w, h, draw){
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  draw(c.getContext('2d'), w, h);
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.anisotropy = 8;
+  return tex;
+}
+
+// Трава
+const grassTex = makeCanvasTexture(256, 256, (g,w,h)=>{
+  g.fillStyle = '#7cb342'; g.fillRect(0,0,w,h);
+  for (let i=0;i<1200;i++){
+    const x = Math.random()*w, y = Math.random()*h, s = Math.random();
+    g.fillStyle = s>0.66 ? '#8bc34a' : s>0.33 ? '#689f38' : '#558b2f';
+    g.fillRect(x, y, 3, 2);
+  }
+});
+grassTex.repeat.set(40, 40);
+
+// Тёмные «джинсовые» штаны
+const pantsTex = makeCanvasTexture(128, 128, (g,w,h)=>{
+  g.fillStyle = '#1d2b22'; g.fillRect(0,0,w,h);
+  for (let i=0;i<900;i++){
+    const x = Math.random()*w, y = Math.random()*h;
+    g.fillStyle = Math.random()>0.5 ? 'rgba(90,120,100,.25)' : 'rgba(10,20,15,.35)';
+    g.fillRect(x, y, 2, 1);
+  }
+  // горизонтальные швы-полосы
+  for (let y=20;y<h;y+=40){
+    g.fillStyle = 'rgba(120,160,130,.15)';
+    g.fillRect(0, y, w, 3);
+  }
+});
+
+// Синяя футболка с тёмным принтом (силуэт)
+const shirtTex = makeCanvasTexture(256, 256, (g,w,h)=>{
+  g.fillStyle = '#1e78c8'; g.fillRect(0,0,w,h);
+  // принт — размашистый тёмный силуэт
+  g.fillStyle = '#0b1b2b';
+  g.beginPath();
+  g.moveTo(40, 110);
+  g.quadraticCurveTo(90, 60, 150, 95);
+  g.quadraticCurveTo(190, 70, 220, 120);
+  g.quadraticCurveTo(180, 160, 130, 150);
+  g.quadraticCurveTo(80, 170, 40, 110);
+  g.fill();
+  // мелкие брызги
+  for (let i=0;i<60;i++){
+    g.fillStyle = 'rgba(5,15,25,.7)';
+    g.fillRect(40 + Math.random()*170, 80 + Math.random()*90, 2, 2);
+  }
+});
+
+// Красная подкладка/ворот
+const redTex = makeCanvasTexture(64, 64, (g,w,h)=>{
+  g.fillStyle = '#d62828'; g.fillRect(0,0,w,h);
+  for (let i=0;i<200;i++){
+    g.fillStyle = Math.random()>0.5 ? 'rgba(255,120,100,.25)' : 'rgba(80,0,0,.25)';
+    g.fillRect(Math.random()*w, Math.random()*h, 2, 2);
+  }
+});
+
+// Текстура волос (пряди)
+const hairTex = makeCanvasTexture(256, 256, (g,w,h)=>{
+  g.fillStyle = '#7a3d12'; g.fillRect(0,0,w,h);
+  for (let i=0;i<80;i++){
+    const x = Math.random()*w;
+    g.strokeStyle = Math.random()>0.5 ? '#b86a1f' : '#5a2a08';
+    g.lineWidth = 2 + Math.random()*4;
+    g.beginPath();
+    g.moveTo(x, 0);
+    g.bezierCurveTo(x+20, h*0.3, x-20, h*0.7, x+10, h);
+    g.stroke();
+  }
+  // блики
+  for (let i=0;i<30;i++){
+    g.strokeStyle = 'rgba(255,200,120,.25)';
+    g.lineWidth = 1.5;
+    const x = Math.random()*w;
+    g.beginPath(); g.moveTo(x, 0); g.lineTo(x+5, h); g.stroke();
+  }
+});
+
+/* ============================================================
+   МИР
+============================================================ */
+const world = new THREE.Group();
+scene.add(world);
+
+const base = new THREE.Mesh(
+  new THREE.BoxGeometry(120, 2, 120),
+  new THREE.MeshStandardMaterial({ map: grassTex, roughness: 0.95 })
+);
+base.position.y = -1;
+base.receiveShadow = true;
+world.add(base);
+
+const rimMat = new THREE.MeshStandardMaterial({ color:0x5a8f3a, roughness:0.9 });
+for (let i=0;i<4;i++){
+  const rim = new THREE.Mesh(new THREE.BoxGeometry(120, 1.2, 1.2), rimMat);
+  rim.castShadow = rim.receiveShadow = true;
+  if (i===0) rim.position.set(0, 0.6, -60);
+  if (i===1) rim.position.set(0, 0.6, 60);
+  if (i===2){ rim.rotation.y = Math.PI/2; rim.position.set(-60, 0.6, 0); }
+  if (i===3){ rim.rotation.y = Math.PI/2; rim.position.set(60, 0.6, 0); }
+  world.add(rim);
+}
+
+const platColors = [0xff6b6b, 0xffd166, 0x06d6a0, 0x4cc9f0, 0xb388ff, 0xff9f1c];
+const platforms = [];
+const platMat = (c) => new THREE.MeshStandardMaterial({ color:c, roughness:0.6, metalness:0.1 });
+
+for (let i=0;i<14;i++){
+  const w = 4 + Math.random()*6;
+  const h = 2 + Math.random()*5;
+  const d = 4 + Math.random()*6;
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w,h,d), platMat(platColors[i % platColors.length]));
+  m.position.set((Math.random()-0.5)*90, h/2, (Math.random()-0.5)*90);
+  if (m.position.length() < 14) m.position.x += 20;
+  m.castShadow = m.receiveShadow = true;
+  world.add(m);
+  platforms.push(m);
+}
+
+function makeTree(x, z){
+  const g = new THREE.Group();
+  const trunk = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.4, 0.55, 3.5, 8),
+    new THREE.MeshStandardMaterial({ color:0x6d4c41, roughness:1 })
+  );
+  trunk.position.y = 1.75; trunk.castShadow = trunk.receiveShadow = true;
+  g.add(trunk);
+  for (let i=0;i<3;i++){
+    const leaf = new THREE.Mesh(
+      new THREE.SphereGeometry(1.6 - i*0.3, 10, 8),
+      new THREE.MeshStandardMaterial({ color: 0x2e7d32, roughness:0.9 })
+    );
+    leaf.position.y = 3.4 + i*1.1;
+    leaf.castShadow = leaf.receiveShadow = true;
+    g.add(leaf);
+  }
+  g.position.set(x, 0, z);
+  world.add(g);
+}
+for (let i=0;i<10;i++){
+  const a = Math.random()*Math.PI*2, r = 20 + Math.random()*30;
+  makeTree(Math.cos(a)*r, Math.sin(a)*r);
+}
+
+function makeCloud(x,y,z){
+  const g = new THREE.Group();
+  const mat = new THREE.MeshStandardMaterial({ color:0xffffff, roughness:1, transparent:true, opacity:0.9 });
+  for (let i=0;i<4;i++){
+    const s = new THREE.Mesh(new THREE.SphereGeometry(1.2 + Math.random()*1.2, 10, 8), mat);
+    s.position.set((i-1.5)*1.4, Math.random()*0.5, Math.random()*0.5);
+    g.add(s);
+  }
+  g.position.set(x,y,z);
+  world.add(g);
+  return g;
+}
+const clouds = [];
+for (let i=0;i<12;i++){
+  clouds.push(makeCloud((Math.random()-0.5)*160, 22 + Math.random()*10, (Math.random()-0.5)*160));
+}
+
+/* ============================================================
+   МОНЕТКИ
+============================================================ */
+const coins = [];
+const coinGeo = new THREE.CylinderGeometry(0.55, 0.55, 0.18, 20);
+const coinMat = new THREE.MeshStandardMaterial({
+  color: 0xffd166, metalness: 0.8, roughness: 0.3,
+  emissive: 0x805000, emissiveIntensity: 0.5
+});
+const TOTAL_COINS = 30;
+document.getElementById('total').textContent = TOTAL_COINS;
+
+function placeCoin(){
+  let x, z, tries = 0;
+  do { x = (Math.random()-0.5)*100; z = (Math.random()-0.5)*100; tries++; }
+  while (Math.hypot(x, z) < 6 && tries < 20);
+  const m = new THREE.Mesh(coinGeo, coinMat);
+  m.position.set(x, 1.2, z);
+  m.rotation.x = Math.PI/2;
+  m.castShadow = true;
+  world.add(m);
+  coins.push({ mesh: m, baseY: 1.2, phase: Math.random()*Math.PI*2, alive: true });
+}
+for (let i=0;i<TOTAL_COINS;i++) placeCoin();
+
+/* ============================================================
+   ПЕРСОНАЖ — стилизованный Бекон по референсу
+============================================================ */
+const player = new THREE.Group();
+scene.add(player);
+
+// Материалы
+const skinMat    = new THREE.MeshStandardMaterial({ color:0xf5f5f5, roughness:0.85 });
+const jacketMat  = new THREE.MeshStandardMaterial({ color:0x1a1a1a, roughness:0.9 });
+const shirtMat   = new THREE.MeshStandardMaterial({ map: shirtTex, roughness:0.85 });
+const redMat     = new THREE.MeshStandardMaterial({ map: redTex, roughness:0.85 });
+const pantsMat   = new THREE.MeshStandardMaterial({ map: pantsTex, roughness:0.95 });
+const shoeMat    = new THREE.MeshStandardMaterial({ color:0xffffff, roughness:0.7 });
+const soleMat    = new THREE.MeshStandardMaterial({ color:0xdedede, roughness:0.6 });
+const hairMat    = new THREE.MeshStandardMaterial({ map: hairTex, roughness:0.6, metalness:0.1 });
+const blackMat   = new THREE.MeshStandardMaterial({ color:0x111111, roughness:0.5 });
+
+/* --- Торс (куртка + футболка + красная подкладка) ---
+   Составной: чёрная куртка по бокам, синяя футболка спереди/сзади,
+   красная полоска у ворота.
+*/
+const torso = new THREE.Group();
+torso.position.y = 3.6;
+
+// синяя футболка (центральный блок, чуть меньше куртки)
+const shirt = new THREE.Mesh(new THREE.BoxGeometry(1.7, 2.2, 1.1), shirtMat);
+shirt.castShadow = shirt.receiveShadow = true;
+torso.add(shirt);
+
+// правая и левая полы куртки (чёрные панели по бокам)
+const jacketL = new THREE.Mesh(new THREE.BoxGeometry(0.45, 2.25, 1.15), jacketMat);
+jacketL.position.x = -1.05; jacketL.castShadow = true; torso.add(jacketL);
+const jacketR = jacketL.clone(); jacketR.position.x = 1.05; torso.add(jacketR);
+
+// спинка куртки (чёрная сзади)
+const jacketBack = new THREE.Mesh(new THREE.BoxGeometry(2.0, 2.25, 0.12), jacketMat);
+jacketBack.position.z = -0.58; torso.add(jacketBack);
+// и спереди по краям — узкие полосы
+const jacketFrontL = new THREE.Mesh(new THREE.BoxGeometry(0.28, 2.25, 0.1), jacketMat);
+jacketFrontL.position.set(-0.95, 0, 0.58); torso.add(jacketFrontL);
+const jacketFrontR = jacketFrontL.clone(); jacketFrontR.position.x = 0.95; torso.add(jacketFrontR);
+
+// красный ворот/подкладка
+const collar = new THREE.Mesh(new THREE.BoxGeometry(1.2, 0.35, 1.15), redMat);
+collar.position.y = 1.0; torso.add(collar);
+
+player.add(torso);
+
+/* --- Голова с лицом --- */
+const head = new THREE.Group();
+const headBox = new THREE.Mesh(new THREE.BoxGeometry(1.7, 1.7, 1.7), skinMat);
+headBox.castShadow = headBox.receiveShadow = true;
+head.add(headBox);
+
+// глаза — маленькие чёрные овалы (как на референсе)
+const eyeGeo = new THREE.SphereGeometry(0.09, 10, 10);
+const eyeL = new THREE.Mesh(eyeGeo, blackMat);
+eyeL.scale.set(0.8, 1.3, 0.5);
+eyeL.position.set(-0.38, 0.2, 0.86); head.add(eyeL);
+const eyeR = eyeL.clone(); eyeR.position.x = 0.38; head.add(eyeR);
+
+// улыбка — дуга из тор-сегмента
+const smile = new THREE.Mesh(
+  new THREE.TorusGeometry(0.28, 0.055, 8, 20, Math.PI),
+  blackMat
+);
+smile.rotation.z = Math.PI; // открытая часть вверх
+smile.position.set(0, -0.28, 0.86);
+head.add(smile);
+
+head.position.y = 5.55;
+player.add(head);
+
+/* --- Волосы: «шапка» из прядей --- */
+const hair = new THREE.Group();
+// основная шапка
+const hairCap = new THREE.Mesh(
+  new THREE.SphereGeometry(0.95, 16, 12, 0, Math.PI*2, 0, Math.PI*0.62),
+  hairMat
+);
+hairCap.scale.set(1.0, 0.95, 1.0);
+hairCap.position.y = 0.25;
+hairCap.castShadow = true;
+hair.add(hairCap);
+
+// пряди-«локоны»: несколько капсул/сфер, торчащих вниз и в стороны
+function lock(x, z, rotY, rotZ, len, r=0.16){
+  const g = new THREE.Group();
+  const seg = new THREE.Mesh(
+    new THREE.CapsuleGeometry(r, len, 4, 8),
+    hairMat
+  );
+  seg.position.y = -len/2;
+  seg.castShadow = true;
+  g.add(seg);
+  g.position.set(x, 0.15, z);
+  g.rotation.y = rotY;
+  g.rotation.z = rotZ;
+  hair.add(g);
+  return g;
+}
+// передняя чёлка
+lock(-0.55,  0.75, 0.1,  0.25, 0.7, 0.17);
+lock(-0.15,  0.85, 0.0,  0.05, 0.85, 0.18);
+lock( 0.25,  0.82, -0.1, -0.15, 0.8, 0.17);
+lock( 0.6,   0.72, -0.2, -0.3, 0.65, 0.16);
+// боковые
+lock(-0.95,  0.3,  0.5,  0.4, 0.8, 0.17);
+lock(-1.0,  -0.2,  0.6,  0.5, 0.75, 0.16);
+lock( 0.95,  0.3, -0.5, -0.4, 0.8, 0.17);
+lock( 1.0,  -0.2, -0.6, -0.5, 0.75, 0.16);
+// сзади
+lock(-0.5, -0.85, 0.3, 0.15, 0.7, 0.16);
+lock( 0.0, -0.95, 0.0, 0.0, 0.75, 0.17);
+lock( 0.5, -0.85,-0.3,-0.15, 0.7, 0.16);
+// верхние вихры
+lock(-0.3, 0.1, 0.0, 0.9, 0.4, 0.14);
+lock( 0.35, 0.1, 0.0, -0.9, 0.4, 0.14);
+lock( 0.0, 0.4, 0.0, 0.0, 0.35, 0.13);
+
+hair.position.y = 0.9; // относительно головы
+head.add(hair);
+
+/* --- Руки: чёрный рукав + белое предплечье + клешня --- */
+function makeArm(side){
+  const g = new THREE.Group();
+  g.position.set(side * 1.45, 4.6, 0);
+
+  // верхняя часть — рукав куртки (чёрный)
+  const upper = new THREE.Mesh(new THREE.BoxGeometry(0.75, 1.1, 0.8), jacketMat);
+  upper.position.y = -0.55;
+  upper.castShadow = true; upper.receiveShadow = true;
+  g.add(upper);
+
+  // предплечье — белое (кожа/перчатка)
+  const lower = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.95, 0.75), skinMat);
+  lower.position.y = -1.55;
+  lower.castShadow = true; lower.receiveShadow = true;
+  g.add(lower);
+
+  // кисть-«клешня»: два пальца-«крючка»
+  const hand = new THREE.Group();
+  hand.position.y = -2.1;
+
+  const palm = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.35, 0.7), skinMat);
+  palm.position.y = -0.1;
+  palm.castShadow = true;
+  hand.add(palm);
+
+  // большой палец (внутренний)
+  const thumb = new THREE.Mesh(
+    new THREE.CapsuleGeometry(0.14, 0.35, 4, 8), skinMat
+  );
+  thumb.position.set(-side * 0.28, -0.35, 0.15);
+  thumb.rotation.z = side * 0.5;
+  thumb.rotation.x = -0.4;
+  thumb.castShadow = true;
+  hand.add(thumb);
+
+  // «палец»-крючок (внешний)
+  const finger = new THREE.Mesh(
+    new THREE.CapsuleGeometry(0.15, 0.45, 4, 8), skinMat
+  );
+  finger.position.set(side * 0.18, -0.5, 0);
+  finger.rotation.z = -side * 0.35;
+  finger.rotation.x = 0.25;
+  finger.castShadow = true;
+  hand.add(finger);
+
+  g.add(hand);
+  return g;
+}
+const armL = makeArm(-1);
+const armR = makeArm(1);
+player.add(armL);
+player.add(armR);
+
+/* --- Ноги: тёмные штаны + белые кроссовки --- */
+function makeLeg(side){
+  const g = new THREE.Group();
+  g.position.set(side * 0.55, 2.45, 0);
+
+  const leg = new THREE.Mesh(new THREE.BoxGeometry(0.85, 2.1, 0.9), pantsMat);
+  leg.position.y = -1.05;
+  leg.castShadow = true; leg.receiveShadow = true;
+  g.add(leg);
+
+  // кроссовок
+  const shoe = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.5, 1.15), shoeMat);
+  shoe.position.set(0, -2.25, 0.1);
+  shoe.castShadow = true;
+  g.add(shoe);
+
+  // подошва
+  const sole = new THREE.Mesh(new THREE.BoxGeometry(0.92, 0.15, 1.18), soleMat);
+  sole.position.set(0, -2.55, 0.1);
+  g.add(sole);
+
+  return g;
+}
+const legL = makeLeg(-1);
+const legR = makeLeg(1);
+player.add(legL);
+player.add(legR);
+
+player.position.set(0, 0, 0);
+
+/* ============================================================
+   ФИЗИКА И УПРАВЛЕНИЕ
+============================================================ */
+const input = { f:0, b:0, l:0, r:0, jump:false, run:false };
+addEventListener('keydown', e => {
+  switch(e.code){
+    case 'KeyW': case 'ArrowUp':    input.f = 1; break;
+    case 'KeyS': case 'ArrowDown':  input.b = 1; break;
+    case 'KeyA': case 'ArrowLeft':  input.l = 1; break;
+    case 'KeyD': case 'ArrowRight': input.r = 1; break;
+    case 'Space': if (!e.repeat) input.jump = true; break;
+    case 'ShiftLeft': case 'ShiftRight': input.run = true; break;
+  }
+});
+addEventListener('keyup', e => {
+  switch(e.code){
+    case 'KeyW': case 'ArrowUp':    input.f = 0; break;
+    case 'KeyS': case 'ArrowDown':  input.b = 0; break;
+    case 'KeyA': case 'ArrowLeft':  input.l = 0; break;
+    case 'KeyD': case 'ArrowRight': input.r = 0; break;
+    case 'ShiftLeft': case 'ShiftRight': input.run = false; break;
+  }
+});
+
+const cam = { yaw: Math.PI * 0.25, pitch: 0.35, dist: 12, target: new THREE.Vector3(0, 3, 0) };
+let dragging = false, lastX = 0, lastY = 0;
+renderer.domElement.addEventListener('mousedown', e => { dragging = true; lastX = e.clientX; lastY = e.clientY; });
+addEventListener('mouseup', () => dragging = false);
+addEventListener('mousemove', e => {
+  if (!dragging) return;
+  cam.yaw   -= (e.clientX - lastX) * 0.005;
+  cam.pitch -= (e.clientY - lastY) * 0.004;
+  cam.pitch = Math.max(0.05, Math.min(1.2, cam.pitch));
+  lastX = e.clientX; lastY = e.clientY;
+});
+addEventListener('wheel', e => {
+  cam.dist = Math.max(6, Math.min(22, cam.dist + e.deltaY * 0.01));
+}, { passive:true });
+
+/* ============================================================
+   СОСТОЯНИЕ ИГРОКА
+============================================================ */
+const P = {
+  vel: new THREE.Vector3(),
+  onGround: true,
+  jumpsLeft: 2,
+  facing: 0,
+  walkPhase: 0,
+  jumpSquash: 0,
+  landSquash: 0,
+  coinsCollected: 0
+};
+
+const GROUND_Y = 0;
+const GRAVITY = 32;
+const WALK_SPEED = 8;
+const RUN_SPEED = 14;
+const JUMP_V = 11.5;
+const PLAYER_RADIUS = 0.9;
+
+const platformBoxes = platforms.map(m => {
+  m.geometry.computeBoundingBox();
+  const bb = m.geometry.boundingBox.clone();
+  bb.translate(m.position);
+  return bb;
+});
+
+function collide(pos, vel, radius, height){
+  if (pos.y <= GROUND_Y){
+    pos.y = GROUND_Y;
+    if (vel.y < 0) vel.y = 0;
+    if (!P.onGround && vel.y === 0){ P.landSquash = 0.25; }
+    P.onGround = true;
+    P.jumpsLeft = 2;
+  } else {
+    P.onGround = false;
+  }
+
+  for (const bb of platformBoxes){
+    const px = Math.max(bb.min.x, Math.min(pos.x, bb.max.x));
+    const pz = Math.max(bb.min.z, Math.min(pos.z, bb.max.z));
+    const dx = pos.x - px, dz = pos.z - pz;
+    const distSq = dx*dx + dz*dz;
+
+    if (distSq < radius*radius && pos.y < bb.max.y && pos.y + height > bb.min.y){
+      const overlapTop = (pos.y + height) - bb.min.y;
+      const overlapBottom = bb.max.y - pos.y;
+      const overlapX = radius - Math.abs(dx);
+      const overlapZ = radius - Math.abs(dz);
+
+      if (vel.y <= 0 && overlapTop < 0.5 && pos.y > bb.max.y - 0.5){
+        pos.y = bb.max.y; vel.y = 0; P.onGround = true; P.jumpsLeft = 2;
+      } else if (vel.y > 0 && overlapBottom < 0.5){
+        pos.y = bb.min.y - height; vel.y = 0;
+      } else {
+        if (Math.abs(dx) > Math.abs(dz)){
+          pos.x += (dx > 0 ? overlapX : -overlapX); vel.x = 0;
+        } else {
+          pos.z += (dz > 0 ? overlapZ : -overlapZ); vel.z = 0;
+        }
+      }
+    }
+  }
+}
+
+/* ============================================================
+   АНИМАЦИЯ
+============================================================ */
+function animatePlayer(dt, speed){
+  const moving = speed > 0.3;
+  const targetAmp = moving ? Math.min(1, speed / WALK_SPEED) : 0;
+  P.walkPhase += dt * (moving ? 8 + speed*0.3 : 0);
+  const amp = P.walkPhase > 0 ? targetAmp : 0;
+
+  // ноги — маятник
+  const legSwing = Math.sin(P.walkPhase) * 0.75 * amp;
+  legL.rotation.x =  legSwing;
+  legR.rotation.x = -legSwing;
+
+  // руки — противофаза
+  const armSwing = Math.sin(P.walkPhase) * 0.55 * amp;
+  armL.rotation.x = -armSwing;
+  armR.rotation.x =  armSwing;
+
+  // лёгкое покачивание корпуса
+  const bob = Math.abs(Math.sin(P.walkPhase * 2)) * 0.08 * amp;
+  torso.position.y = 3.6 + bob;
+  head.position.y = 5.55 + bob;
+  armL.position.y = 4.6 + bob;
+  armR.position.y = 4.6 + bob;
+
+  // наклон при беге
+  const runLean = input.run && moving ? 0.16 : 0.04 * amp;
+  torso.rotation.x = runLean;
+  head.rotation.x = runLean * 0.5;
+
+  // сквош
+  if (P.jumpSquash > 0){
+    P.jumpSquash -= dt * 4;
+    const s = 1 + Math.max(0, P.jumpSquash) * 0.3;
+    player.scale.set(1/s, s, 1/s);
+  } else if (P.landSquash > 0){
+    P.landSquash -= dt * 5;
+    const s = 1 - Math.max(0, P.landSquash) * 0.4;
+    player.scale.set(1/s, s, 1/s);
+  } else {
+    player.scale.lerp(new THREE.Vector3(1,1,1), 0.2);
+  }
+}
+
+/* ============================================================
+   ИГРОВОЙ ЦИКЛ
+============================================================ */
+const clock = new THREE.Clock();
+
+function update(dt){
+  const yaw = cam.yaw;
+  const forward = new THREE.Vector3(-Math.sin(yaw), 0, -Math.cos(yaw));
+  const right   = new THREE.Vector3( Math.cos(yaw), 0, -Math.sin(yaw));
+
+  const move = new THREE.Vector3();
+  if (input.f) move.add(forward);
+  if (input.b) move.sub(forward);
+  if (input.r) move.add(right);
+  if (input.l) move.sub(right);
+
+  const moving = move.lengthSq() > 0;
+  if (moving) move.normalize();
+
+  const maxSpeed = input.run ? RUN_SPEED : WALK_SPEED;
+  const targetVX = move.x * maxSpeed;
+  const targetVZ = move.z * maxSpeed;
+  const accel = P.onGround ? 14 : 6;
+  P.vel.x = THREE.MathUtils.lerp(P.vel.x, targetVX, 1 - Math.exp(-accel * dt));
+  P.vel.z = THREE.MathUtils.lerp(P.vel.z, targetVZ, 1 - Math.exp(-accel * dt));
+
+  if (input.jump){
+    if (P.jumpsLeft > 0){
+      P.vel.y = JUMP_V * (P.jumpsLeft === 2 ? 1 : 0.85);
+      P.jumpsLeft--;
+      P.onGround = false;
+      P.jumpSquash = 0.3;
+    }
+    input.jump = false;
+  }
+
+  P.vel.y -= GRAVITY * dt;
+
+  const pos = player.position;
+  pos.x += P.vel.x * dt;
+  pos.z += P.vel.z * dt;
+  pos.y += P.vel.y * dt;
+
+  const LIMIT = 58;
+  pos.x = Math.max(-LIMIT, Math.min(LIMIT, pos.x));
+  pos.z = Math.max(-LIMIT, Math.min(LIMIT, pos.z));
+
+  collide(pos, P.vel, PLAYER_RADIUS, 2.2);
+
+  if (moving){
+    const targetFacing = Math.atan2(move.x, move.z);
+    let diff = targetFacing - P.facing;
+    while (diff > Math.PI) diff -= Math.PI*2;
+    while (diff < -Math.PI) diff += Math.PI*2;
+    P.facing += diff * Math.min(1, dt * 12);
+    player.rotation.y = P.facing;
+  }
+
+  const horizSpeed = Math.hypot(P.vel.x, P.vel.z);
+  animatePlayer(dt, horizSpeed);
+
+  // монетки
+  for (const c of coins){
+    if (!c.alive) continue;
+    c.phase += dt * 3;
+    c.mesh.rotation.z += dt * 2.5;
+    c.mesh.position.y = c.baseY + Math.sin(c.phase) * 0.25;
+
+    const d = c.mesh.position.distanceTo(player.position.clone().add(new THREE.Vector3(0, 1.2, 0)));
+    if (d < 1.6){
+      c.alive = false;
+      world.remove(c.mesh);
+      P.coinsCollected++;
+      document.getElementById('coins').textContent = P.coinsCollected;
+      burstSparks(c.mesh.position);
+    }
+  }
+
+  // облака
+  for (const cl of clouds){
+    cl.position.x += dt * 0.6;
+    if (cl.position.x > 90) cl.position.x = -90;
+  }
+
+  // камера
+  const camTarget = player.position.clone().add(new THREE.Vector3(0, 3.2, 0));
+  cam.target.lerp(camTarget, 0.12);
+  const cx = cam.target.x + Math.sin(cam.yaw) * Math.cos(cam.pitch) * cam.dist;
+  const cy = cam.target.y + Math.sin(cam.pitch) * cam.dist;
+  const cz = cam.target.z + Math.cos(cam.yaw) * Math.cos(cam.pitch) * cam.dist;
+  camera.position.lerp(new THREE.Vector3(cx, cy, cz), 0.15);
+  camera.lookAt(cam.target);
+
+  sun.position.set(player.position.x + 40, 70, player.position.z + 30);
+  sun.target.position.copy(player.position);
+
+  document.getElementById('spd').textContent = horizSpeed.toFixed(1);
+  document.getElementById('air').textContent = P.jumpsLeft;
+}
+
+/* ============================================================
+   ИСКРЫ
+============================================================ */
+const sparks = [];
+const sparkGeo = new THREE.SphereGeometry(0.12, 6, 6);
+const sparkMat = new THREE.MeshBasicMaterial({ color: 0xffd166 });
+
+function burstSparks(pos){
+  for (let i=0;i<10;i++){
+    const m = new THREE.Mesh(sparkGeo, sparkMat);
+    m.position.copy(pos);
+    const v = new THREE.Vector3((Math.random()-0.5)*8, 2 + Math.random()*6, (Math.random()-0.5)*8);
+    scene.add(m);
+    sparks.push({ mesh: m, vel: v, life: 0.6 });
+  }
+}
+function updateSparks(dt){
+  for (const s of sparks){
+    s.life -= dt;
+    s.vel.y -= 20 * dt;
+    s.mesh.position.addScaledVector(s.vel, dt);
+    s.mesh.scale.setScalar(Math.max(0.01, s.life / 0.6));
+  }
+  for (let i = sparks.length - 1; i >= 0; i--){
+    if (sparks[i].life <= 0){ scene.remove(sparks[i].mesh); sparks.splice(i, 1); }
+  }
+}
+
+/* ============================================================
+   ЗАПУСК
+============================================================ */
+function loop(){
+  const dt = Math.min(clock.getDelta(), 0.05);
+  update(dt);
+  updateSparks(dt);
+  renderer.render(scene, camera);
+  requestAnimationFrame(loop);
+}
+loop();
+</script>
+</body>
+</html>
